@@ -1,0 +1,49 @@
+# Deploys main to the lab on every push (or by hand from the Actions tab).
+# Runs on the self-hosted "lab" runner (CT109 deploy-runner), which reaches
+# CT103 over SSH as the limited "deploy" user. Secrets (.env.local) stay on
+# CT103 and are never touched by the sync. If the image fails to build, the
+# running container is left as it was.
+name: Deploy to lab
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-lab
+  cancel-in-progress: false
+
+env:
+  DEPLOY_HOST: 10.10.10.104
+  APP_DIR: /opt/fundraising-tracker
+  HEALTH_URL: http://10.10.10.104:3000/
+  SSH: ssh -i /home/runner/.ssh/lab_deploy -o BatchMode=yes
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, lab]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync code to CT103
+        run: |
+          rsync -az --delete -e "$SSH" \
+            --exclude .git --exclude .github --exclude .claude/ \
+            --exclude '.env' --exclude '.env.*' \
+            --exclude node_modules/ --exclude .next/ \
+            --exclude data/ --exclude deploy.sh \
+            ./ "deploy@$DEPLOY_HOST:$APP_DIR/"
+
+      - name: Build and restart
+        run: $SSH "deploy@$DEPLOY_HOST" "cd $APP_DIR && docker compose up -d --build"
+
+      - name: Health check
+        run: |
+          for i in $(seq 1 45); do
+            curl -fsS -o /dev/null "$HEALTH_URL" && echo ok && exit 0
+            sleep 2
+          done
+          echo "App did not answer $HEALTH_URL within 90s" >&2
+          $SSH "deploy@$DEPLOY_HOST" "cd $APP_DIR && docker compose ps && docker compose logs --tail 50" || true
+          exit 1
